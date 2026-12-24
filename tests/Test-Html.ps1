@@ -122,6 +122,26 @@ try {
         Assert-That 'folder report.html is a standalone document' ($folderContent -like '*<!DOCTYPE html>*' -and $folderContent -notmatch '(?i)<\s*script') 'not a standalone document'
         Assert-That 'folder run has no compare section' ($folderContent -notlike '*Comparison with previous report*') 'compare section present without -Compare'
     }
+
+    # --- part 4: a target that cannot be written ends the run before any check ---
+    $outBad = Join-Path $tmp 'out-html-bad'
+    $blocker = Join-Path $tmp 'blocker'
+    Set-Content -LiteralPath $blocker -Value 'a file, not a folder' -Encoding UTF8
+    $run3 = Invoke-AuditSub @('-OutputPath', $outBad, '-SkipWinget', '-Quiet', '-Html', (Join-Path $blocker 'report.html'))
+    Assert-That 'unusable html target exits 1' ($run3.Code -eq 1) "exit $($run3.Code): $($run3.Text)"
+    Assert-That 'unusable html target is named clearly' ($run3.Text -like '*HTML target*') $run3.Text
+    Assert-That 'unusable html target leaves no report' (-not (Test-Path -LiteralPath $outBad)) $outBad
+
+    # --- part 5: the file cannot be written at the end: other reports stay, exit code 1 ---
+    $locked = Join-Path $tmp 'locked.html'
+    Set-Content -LiteralPath $locked -Value 'in use' -Encoding UTF8
+    $handle = [System.IO.File]::Open($locked, 'Open', 'Read', 'None')
+    $outLocked = Join-Path $tmp 'out-html-locked'
+    try { $run4 = Invoke-AuditSub @('-OutputPath', $outLocked, '-SkipWinget', '-Quiet', '-Html', $locked) }
+    finally { $handle.Dispose() }
+    Assert-That 'locked html target exits 1' ($run4.Code -eq 1) "exit $($run4.Code): $($run4.Text)"
+    Assert-That 'locked html target is reported' ($run4.Text -like '*HTML report not written*') $run4.Text
+    Assert-That 'locked html target keeps report.json' (@(Get-ChildItem -LiteralPath $outLocked -Recurse -Filter 'report.json' -ErrorAction SilentlyContinue).Count -eq 1) $outLocked
 }
 finally {
     if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force }

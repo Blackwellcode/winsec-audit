@@ -76,11 +76,11 @@ powershell -ExecutionPolicy Bypass -File .\winsec-audit.ps1 -Html .\report.html 
 
 The section also notes, as hints, if the earlier report used a different tool version, a different elevation state, or a different computer. In JSON the section is the `compare` property (`Notes`, `Summary`, `New`, `Fixed`, `Changed`, `UnchangedCount`, `NotComparable`); without `-Compare` the JSON and Markdown output are unchanged.
 
-The compare file is validated before any check runs and is only ever read as data. A missing, unreadable, broken or foreign file (not a plausible report from this tool) ends the run with exit code 1 and no report. Values taken from it are escaped in Markdown (pipes and line breaks) and in HTML, and with `-Redact` they are redacted like the rest of the report.
+The compare file is validated before any check runs and is only ever read as data. A missing, unreadable, broken or foreign file (not a plausible report from this tool) ends the run with exit code 1 and no report. Values taken from it are escaped in Markdown (pipes and line breaks) and in HTML, and check IDs, severities and the tool version must have the expected form. With `-Redact` the earlier evidence is left out and replaced by a placeholder, unless the earlier report was itself written with `-Redact`.
 
 ## HTML report
 
-`-Html <path>` writes one self-contained HTML file: no JavaScript, no external resources, light/dark colours follow the system setting (`prefers-color-scheme`), and the layout stays readable at a window width of 390 px. All checks are listed sorted by severity (Critical first), and every value is HTML-escaped, including values that come from a `-Compare` file.
+`-Html <path>` writes one self-contained HTML file: no JavaScript, no external resources, light/dark colours follow the system setting (`prefers-color-scheme`), and on narrow windows the tables scroll sideways instead of squeezing the text. A target that cannot be written ends the run with exit code 1 before any check runs; if writing fails only at the end, the Markdown and JSON reports stay and the exit code is 1 (3 if `-FailOn` matched). All checks are listed sorted by severity (Critical first), and every value is HTML-escaped, including values that come from a `-Compare` file.
 
 ## How it works
 
@@ -125,7 +125,7 @@ Side effects that remain: Windows itself writes to its own logs (`CBS.log`, `dis
 
 Reports contain host name, user name, account names, installed software and listening ports. They are written only to disk. The only network request the script makes is the `winget` source query, and `-SkipWinget` turns that off. Autostarts, services and tasks on network paths are reported but not opened. `reports/` is git-ignored.
 
-Use `-Redact` before sharing a report, and read it once yourself: names of software, services, scheduled tasks, firewall rules and certificates stay in it. The same applies to values copied from a `-Compare` file into the new report; `-Redact` redacts those too.
+Use `-Redact` before sharing a report, and read it once yourself: names of software, services, scheduled tasks, firewall rules and certificates stay in it. Evidence from an unredacted `-Compare` file is not copied into a redacted report.
 
 ## Development
 

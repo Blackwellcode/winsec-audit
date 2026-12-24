@@ -43,7 +43,7 @@ try {
     $tokens = $null; $parseErrors = $null
     $ast = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path -LiteralPath $audit).Path, [ref]$tokens, [ref]$parseErrors)
     if (@($parseErrors).Count) { throw "winsec-audit.ps1 has parse errors: $($parseErrors[0].Message)" }
-    $wanted = 'Get-PropValue', 'Protect-ReportText', 'Read-CompareReport', 'Get-Comparison'
+    $wanted = 'Get-PropValue', 'Protect-ReportText', 'Read-CompareReport', 'Get-Comparison', 'ConvertTo-MdCell'
     foreach ($f in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
         if ($f.Name -in $wanted) { . ([scriptblock]::Create($f.Extent.Text)) }
     }
@@ -115,7 +115,24 @@ try {
     $fixedText = (@($cmpRedacted.Fixed) | ForEach-Object { "$($_.PreviousEvidence)" }) -join "`n"
     $notesRedacted = (@($cmpRedacted.Notes) -join "`n")
     Assert-That 'redacted note names no computer' ($notesRedacted -notlike '*OTHER-PC-FIXTURE*' -and $notesRedacted -notlike '*CURRENT-PC-FIXTURE*' -and $notesRedacted -like '*different computer*') 'note still names a computer'
-    Assert-That 'redacted previous evidence names no computer' ($fixedText -notlike "*$env:COMPUTERNAME*" -and $fixedText -like '*<HOST>*') 'previous evidence was not redacted'
+    Assert-That 'redacted previous evidence names no computer' ($fixedText -notlike "*$env:COMPUTERNAME*" -and $fixedText -like '*<redacted, see the previous report>*') 'previous evidence was not redacted'
+
+    # Names this run cannot know (other accounts, an old computer name) must not survive -Redact either
+    $leaky = [pscustomobject]@{
+        meta    = [pscustomobject]@{ Tool = 'winsec-audit 1.0.0'; Elevated = $true; Computer = 'OLD-NAME-FIXTURE' }
+        results = @((New-Result 'ACC-01' 'Warn' 'Enabled accounts: anna.fixture on OLD-NAME-FIXTURE'), (New-Result 'ZZ-01' 'Pass' 'anna.fixture' 'Title anna.fixture'))
+    }
+    $leakyCmp = Get-Comparison -Previous $leaky -CurrentResults @((New-Result 'ACC-01' 'Pass')) `
+        -CurrentTool 'winsec-audit 1.1.0' -CurrentComputer 'CURRENT-PC-FIXTURE' -CurrentElevated $true -RedactText $true
+    $leakyText = $leakyCmp | ConvertTo-Json -Depth 6
+    Assert-That 'redact drops unknown names from the previous report' ($leakyText -notlike '*anna.fixture*' -and $leakyText -notlike '*OLD-NAME-FIXTURE*') $leakyText
+
+    # A redacted earlier report says nothing about the computer: no "different computer" note
+    $leaky.meta.Computer = '<HOST>'
+    $unknownCmp = Get-Comparison -Previous $leaky -CurrentResults @((New-Result 'ACC-01' 'Pass')) `
+        -CurrentTool 'winsec-audit 1.0.0' -CurrentComputer 'CURRENT-PC-FIXTURE' -CurrentElevated $true -RedactText $false
+    $unknownNotes = @($unknownCmp.Notes) -join "`n"
+    Assert-That 'redacted earlier report is not called a different computer' ($unknownNotes -notlike '*different computer*' -and $unknownNotes -like '*cannot be checked*') $unknownNotes
 
     # --- part 1b: Read-CompareReport accepts a valid file and rejects the rest ---
     function Assert-ReadFails([string]$Name, [string]$File, [string]$Like) {
@@ -158,6 +175,27 @@ try {
     $badStatusFile = Join-Path $tmp 'bad-status.json'
     $badStatusDoc | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $badStatusFile -Encoding UTF8
     Assert-ReadFails 'invalid status is rejected' $badStatusFile '*invalid status*'
+
+    foreach ($bad in @(
+            @{ Name = 'invalid Id is rejected'; Id = 'OS-02 | x'; Severity = 'Medium'; Tool = 'winsec-audit 1.0.0'; Like = '*invalid Id*' },
+            @{ Name = 'Id with a line break is rejected'; Id = "OS-02`n"; Severity = 'Medium'; Tool = 'winsec-audit 1.0.0'; Like = '*invalid Id*' },
+            @{ Name = 'invalid severity is rejected'; Id = 'OS-02'; Severity = 'High | [x](http://example.invalid)'; Tool = 'winsec-audit 1.0.0'; Like = '*invalid severity*' },
+            @{ Name = 'text after the tool version is rejected'; Id = 'OS-02'; Severity = 'Medium'; Tool = 'winsec-audit 1.0.0 on OLD-NAME-FIXTURE'; Like = '*unexpected tool version*' })) {
+        $badResult = New-Result $bad.Id 'Pass'
+        $badResult.Severity = $bad.Severity
+        $badFile = Join-Path $tmp 'bad-field.json'
+        [pscustomobject]@{ meta = [pscustomobject]@{ Tool = $bad.Tool }; results = @((New-Result 'OS-01' 'Pass'), $badResult) } |
+            ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $badFile -Encoding UTF8
+        Assert-ReadFails $bad.Name $badFile $bad.Like
+    }
+
+    # UTF-8 without BOM (PowerShell 7, other editors) keeps its characters
+    $umlaut = 'Ger' + [char]0xE4 + 't'
+    $utf8Doc = [pscustomobject]@{ meta = [pscustomobject]@{ Tool = 'winsec-audit 1.0.0' }; results = @((New-Result 'OS-01' 'Pass' $umlaut)) }
+    $utf8File = Join-Path $tmp 'utf8-no-bom.json'
+    [System.IO.File]::WriteAllText($utf8File, ($utf8Doc | ConvertTo-Json -Depth 5), (New-Object System.Text.UTF8Encoding($false)))
+    $utf8Back = Read-CompareReport $utf8File
+    Assert-That 'UTF-8 without BOM is read correctly' ([string]@($utf8Back.results)[0].Evidence -ceq $umlaut) ([string]@($utf8Back.results)[0].Evidence)
 
     Assert-ReadFails 'missing file is rejected' (Join-Path $tmp 'does-not-exist.json') '*not found*'
 
