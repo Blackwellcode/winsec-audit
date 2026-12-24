@@ -217,11 +217,11 @@ try {
         elseif ($id -eq $errorId) { $status = 'Error' }
         $fixtureResults.Add([pscustomobject]@{
                 Id = $id; Category = 'Fixture'; Title = "Fixture $id"; Severity = 'Medium'; Weight = 1
-                Status = $status; Evidence = 'previous evidence | with pipe'; Fix = 'previous fix'
+                Status = $status; Evidence = 'previous evidence | with pipe <img src=https://example.invalid/c.png> [x](https://example.invalid)'; Fix = 'previous fix'
             })
     }
     $fixture = [pscustomobject]@{
-        meta    = [pscustomobject]@{ Tool = 'winsec-audit 1.0.0'; Timestamp = '2000-01-01T00:00:00'; Computer = 'OTHER-PC-FIXTURE'; User = 'fixture-user'; Elevated = (-not $isAdminTest); OS = 'fixture'; PowerShell = 'fixture'; Deep = $false; Score = 0 }
+        meta    = [pscustomobject]@{ Tool = 'winsec-audit 1.0.0'; Timestamp = '2000-01-01T00:00:00'; Computer = 'OTHER-PC-FIXTURE<img src=https://example.invalid/h.png>'; User = 'fixture-user'; Elevated = (-not $isAdminTest); OS = 'fixture'; PowerShell = 'fixture'; Deep = $false; Score = 0 }
         summary = [pscustomobject]@{ Pass = 0; Warn = 0; Fail = 0; Info = 0; Skipped = 0; Error = 0 }
         results = $fixtureResults.ToArray()
     }
@@ -239,6 +239,9 @@ try {
     Assert-That 'json has a compare section' ($null -ne $json.PSObject.Properties['compare']) 'compare property missing'
     Assert-That 'markdown has a comparison section' ($md -like '*## Comparison with previous report*') 'heading missing'
     Assert-That 'markdown names the not-comparable checks' ($md -like '*Not comparable*') 'heading missing'
+
+    Assert-That 'markdown shows the earlier computer name' ($md -like '*OTHER-PC-FIXTURE&lt;img*') 'escaped name missing'
+    Assert-That 'markdown carries no HTML or link from the earlier report' (($md -notlike '*<img*') -and ($md -notlike '*`[x`](https*')) 'raw markup found'
 
     # independently compute the expected classification from fixture + current results
     $prevById = @{}; foreach ($r in @($fixture.results)) { $prevById[[string]$r.Id] = $r }

@@ -22,8 +22,9 @@
 .PARAMETER Html
     Also writes a standalone HTML report (no JavaScript, no external resources). If the value
     ends in .html or .htm it is the HTML file path; otherwise it is a folder and report.html
-    is written into it. A target that cannot be written ends the run with exit code 1 before any
-    check runs. If writing fails only at the end, the other reports stay and the exit code is 1
+    is written into it. An impossible target (invalid path, missing drive, read-only file) ends the
+    run with exit code 1 before any check runs. If writing fails only at the end (for example
+    missing permissions or a locked file), the other reports stay and the exit code is 1
     (3 if -FailOn matched).
 
 .PARAMETER Deep
@@ -38,7 +39,8 @@
     read the report before sharing it.
 
 .PARAMETER FailOn
-    Exit code 3 if a check failed with at least this severity. Default: None (always exit 0).
+    Exit code 3 if a check failed with at least this severity. Default: None.
+    Exit code 1 is separate: a rejected -Compare file or an -Html report that cannot be written.
 
 .EXAMPLE
     .\winsec-audit.ps1
@@ -451,7 +453,8 @@ if ($Compare) {
 
 # The same for a target that can never hold the HTML report. Nothing is written yet.
 if ($Html) {
-    $htmlProblem = Get-HtmlTargetProblem $Html
+    try { $htmlProblem = Get-HtmlTargetProblem $Html }
+    catch { $htmlProblem = "HTML target is not a valid path: $Html ($($_.Exception.Message))" }
     if ($htmlProblem) {
         Write-Host "ERROR: $htmlProblem" -ForegroundColor Red
         exit 1
@@ -1160,6 +1163,13 @@ function ConvertTo-MdCell([string]$Text) {
     return (($Text -replace '\|', '\|') -replace "`r?`n", '<br>')
 }
 
+function ConvertTo-MdForeignCell([string]$Text) {
+    # For the comparison section: the earlier report is a foreign file, so its values must not
+    # become HTML, images or links when the Markdown is rendered.
+    if ($null -eq $Text) { return '' }
+    return (ConvertTo-MdCell ($Text -replace '&', '&amp;' -replace '<', '&lt;' -replace '>', '&gt;' -replace '\[', '&#91;'))
+}
+
 function Get-HtmlReport {
     # Standalone HTML: no JavaScript, no external resources, every value escaped.
     # Findings are sorted by severity (Critical first), then by status, then by Id.
@@ -1297,7 +1307,7 @@ function Write-Report {
         $md.Add('## Comparison with previous report')
         $md.Add('')
         $cmpNotes = @(Get-PropValue $cmp 'Notes' | Where-Object { $null -ne $_ })
-        foreach ($note in $cmpNotes) { $md.Add("- $(ConvertTo-MdCell ([string]$note))") }
+        foreach ($note in $cmpNotes) { $md.Add("- $(ConvertTo-MdForeignCell ([string]$note))") }
         if ($cmpNotes.Count) { $md.Add('') }
         $md.Add("New findings: $($cmp.Summary.New). Fixed findings: $($cmp.Summary.Fixed). Status changed: $($cmp.Summary.Changed). Unchanged: $($cmp.UnchangedCount). Not comparable: $($cmp.Summary.NotComparable).")
         $md.Add('')
@@ -1314,7 +1324,7 @@ function Write-Report {
                 $md.Add('| ID | Severity | Previous | Current | Check | Evidence | Fix |'); $md.Add('| :--- | :--- | :--- | :--- | :--- | :--- | :--- |')
                 foreach ($r in $items) {
                     $ev = if ($section.Name -eq 'Fixed findings') { [string]$r.PreviousEvidence } else { [string]$r.Evidence }
-                    $md.Add("| $(ConvertTo-MdCell $r.Id) | $(ConvertTo-MdCell $r.Severity) | $($r.PreviousStatus) | $($r.CurrentStatus) | $(ConvertTo-MdCell $r.Title) | $(ConvertTo-MdCell $ev) | $(ConvertTo-MdCell $r.Fix) |")
+                    $md.Add("| $(ConvertTo-MdCell $r.Id) | $(ConvertTo-MdCell $r.Severity) | $($r.PreviousStatus) | $($r.CurrentStatus) | $(ConvertTo-MdForeignCell $r.Title) | $(ConvertTo-MdForeignCell $ev) | $(ConvertTo-MdForeignCell $r.Fix) |")
                 }
             }
             else { $md.Add('None.') }
@@ -1325,7 +1335,7 @@ function Write-Report {
         if (@($cmp.NotComparable).Count) {
             $md.Add('| ID | Severity | Previous | Current | Check | Reason |'); $md.Add('| :--- | :--- | :--- | :--- | :--- | :--- |')
             foreach ($r in @($cmp.NotComparable)) {
-                $md.Add("| $(ConvertTo-MdCell $r.Id) | $(ConvertTo-MdCell $r.Severity) | $($r.PreviousStatus) | $($r.CurrentStatus) | $(ConvertTo-MdCell $r.Title) | $(ConvertTo-MdCell $r.Reason) |")
+                $md.Add("| $(ConvertTo-MdCell $r.Id) | $(ConvertTo-MdCell $r.Severity) | $($r.PreviousStatus) | $($r.CurrentStatus) | $(ConvertTo-MdForeignCell $r.Title) | $(ConvertTo-MdForeignCell $r.Reason) |")
             }
         }
         else { $md.Add('None.') }

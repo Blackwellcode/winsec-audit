@@ -132,6 +132,9 @@ try {
     Assert-That 'unusable html target is named clearly' ($run3.Text -like '*HTML target*') $run3.Text
     Assert-That 'unusable html target leaves no report' (-not (Test-Path -LiteralPath $outBad)) $outBad
 
+    $run5 = Invoke-AuditSub @('-OutputPath', $outBad, '-SkipWinget', '-Quiet', '-Html', 'a|b.html')
+    Assert-That 'invalid html path exits 1 with a clear message' (($run5.Code -eq 1) -and ($run5.Text -match 'ERROR: HTML target')) "exit $($run5.Code): $($run5.Text)"
+
     # --- part 5: the file cannot be written at the end: other reports stay, exit code 1 ---
     $locked = Join-Path $tmp 'locked.html'
     Set-Content -LiteralPath $locked -Value 'in use' -Encoding UTF8
