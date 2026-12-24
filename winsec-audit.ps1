@@ -5,11 +5,27 @@
 .DESCRIPTION
     Runs 49 checks (patching, Microsoft Defender, firewall, network exposure, accounts,
     boot integrity, logging, persistence, software updates, system integrity) and writes
-    report.md and report.json. The script never changes system state; tests/Test-ReadOnly.ps1
-    enforces that on every commit. Without elevation, admin-only checks are reported as Skipped.
+    report.md and report.json. With -Html it also writes a standalone HTML report, and with
+    -Compare it adds a section that compares this run with an earlier report.json. The script
+    never changes system state; tests/Test-ReadOnly.ps1 enforces that on every commit. Without
+    elevation, admin-only checks are reported as Skipped.
 
 .PARAMETER OutputPath
     Folder for the reports. A sub folder <computer>-<timestamp> is created inside it. Default: .\reports next to the script.
+
+.PARAMETER Compare
+    Path to an earlier report.json from this tool. The new report gets a comparison section
+    (new findings, fixed findings, changed status, unchanged count, not comparable). The file
+    is only read as data, and it is validated before the checks run; an unreadable, broken or
+    foreign file ends the run with exit code 1 before any check runs.
+
+.PARAMETER Html
+    Also writes a standalone HTML report (no JavaScript, no external resources). If the value
+    ends in .html or .htm it is the HTML file path; otherwise it is a folder and report.html
+    is written into it. An impossible target (invalid path, missing drive, read-only file) ends the
+    run with exit code 1 before any check runs. If writing fails only at the end (for example
+    missing permissions or a locked file), the other reports stay and the exit code is 1
+    (3 if -FailOn matched).
 
 .PARAMETER Deep
     Adds DISM /ScanHealth and sfc /verifyonly (elevated, several minutes). Both only verify.
@@ -23,11 +39,13 @@
     read the report before sharing it.
 
 .PARAMETER FailOn
-    Exit code 3 if a check failed with at least this severity. Default: None (always exit 0).
+    Exit code 3 if a check failed with at least this severity. Default: None.
+    Exit code 1 is separate: a rejected -Compare file or an -Html report that cannot be written.
 
 .EXAMPLE
     .\winsec-audit.ps1
     .\winsec-audit.ps1 -Deep -Redact
+    .\winsec-audit.ps1 -Html .\report.html -Compare .\previous-report.json
 #>
 [CmdletBinding()]
 param(
@@ -35,6 +53,8 @@ param(
     [switch]$Deep,
     [switch]$SkipWinget,
     [switch]$Redact,
+    [string]$Compare,
+    [string]$Html,
     [ValidateSet('None', 'Critical', 'High', 'Medium', 'Low')][string]$FailOn = 'None',
     [switch]$Quiet
 )
@@ -46,7 +66,9 @@ $ErrorActionPreference = 'Stop'
 # empty while it evaluates param defaults under "powershell -File", and Join-Path then fails.
 if (-not $OutputPath) { $OutputPath = Join-Path $PSScriptRoot 'reports' }
 
-$script:Version = '1.0.0'
+$script:Version = '1.1.0'
+$script:PriorReport = $null
+$script:CompareResult = $null
 $script:Results = New-Object System.Collections.Generic.List[object]
 $script:SigCache = @{}
 $script:SeverityRank = @{ Info = 0; Low = 1; Medium = 2; High = 3; Critical = 4 }
@@ -247,9 +269,199 @@ function Protect-ReportText([string]$Text) {
     return $t
 }
 
+function ConvertTo-HtmlText([string]$Text) {
+    if ($null -eq $Text) { return '' }
+    $t = $Text -replace '&', '&amp;'
+    $t = $t -replace '<', '&lt;'
+    $t = $t -replace '>', '&gt;'
+    $t = $t -replace '"', '&quot;'
+    $t = $t -replace "'", '&#39;'
+    return ($t -replace "`r?`n", '<br>')
+}
+
+function Get-HtmlTargetProblem([string]$Path) {
+    # Returns a message if the -Html target cannot be written, otherwise nothing. Read-only check.
+    # PowerShell 7 accepts these characters in path functions and would fail only when writing.
+    if (($Path -replace '^[\\/]{2}\?[\\/]', '') -match '[<>"|?*\x00-\x1F]') { return "HTML target is not a valid path: $Path" }
+    $isFile = $Path -match '(?i)\.html?$'
+    $file = if ($isFile) { $Path } else { Join-Path $Path 'report.html' }
+    if (Test-Path -LiteralPath $file -PathType Container) { return "HTML target is a folder: $file" }
+    if ((Test-Path -LiteralPath $file -PathType Leaf) -and (Get-Item -LiteralPath $file -Force).IsReadOnly) { return "HTML target is read-only: $file" }
+    $folder = Split-Path -Path $file -Parent
+    while ($folder) {
+        if (Test-Path -LiteralPath $folder -PathType Container) { return }
+        if (Test-Path -LiteralPath $folder -PathType Leaf) { return "HTML target folder is a file: $folder" }
+        $folder = Split-Path -Path $folder -Parent
+    }
+    if ([System.IO.Path]::IsPathRooted($file)) { return "HTML target drive or share not found: $file" }
+}
+
+function Read-CompareReport([string]$Path) {
+    # The file is only read as data. Anything that is not a plausible winsec-audit report
+    # (missing, unreadable, broken JSON, foreign JSON, invalid results) is rejected here,
+    # before any check runs.
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw "Compare report not found: $Path" }
+    $raw = ''
+    try { $raw = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 -ErrorAction Stop }
+    catch { throw "Compare report cannot be read: $Path ($($_.Exception.Message))" }
+    if ([string]::IsNullOrWhiteSpace($raw)) { throw "Compare report is empty: $Path" }
+    $doc = $null
+    try { $doc = $raw | ConvertFrom-Json -ErrorAction Stop }
+    catch { throw "Compare report is not valid JSON: $Path ($($_.Exception.Message))" }
+    if ($null -eq $doc -or $doc -is [array] -or $doc -is [string]) { throw "Compare report is not a winsec-audit report: $Path" }
+    $meta = Get-PropValue $doc 'meta'
+    $results = Get-PropValue $doc 'results'
+    if ($null -eq $meta -or $null -eq $results -or $results -is [string]) { throw "Compare report is not a winsec-audit report (meta/results missing): $Path" }
+    $tool = [string](Get-PropValue $meta 'Tool')
+    if ($tool -notlike 'winsec-audit *') { throw "Compare report is not a winsec-audit report (meta.Tool missing): $Path" }
+    if ($tool -notmatch '^winsec-audit \d+(\.\d+){1,3}\z') { throw "Compare report has an unexpected tool version: $Path" }
+    $arr = @($results)
+    if ($arr.Count -eq 0) { throw "Compare report contains no results: $Path" }
+    $allowed = 'Pass', 'Warn', 'Fail', 'Info', 'Skipped', 'Error'
+    $severities = 'Info', 'Low', 'Medium', 'High', 'Critical'
+    $seen = @{}
+    foreach ($r in $arr) {
+        if ($null -eq $r -or $r -is [string]) { throw "Compare report contains an invalid result entry: $Path" }
+        $id = [string](Get-PropValue $r 'Id')
+        $status = [string](Get-PropValue $r 'Status')
+        if ([string]::IsNullOrWhiteSpace($id)) { throw "Compare report contains a result without an Id: $Path" }
+        if ($id -cnotmatch '^[A-Z]+-\d+\z') { throw "Compare report contains a result with an invalid Id: $Path" }
+        if ([string](Get-PropValue $r 'Severity') -notin $severities) { throw "Compare report result $id has an invalid severity: $Path" }
+        if ($status -notin $allowed) { throw "Compare report result $id has an invalid status '$status': $Path" }
+        if ($seen.ContainsKey($id)) { throw "Compare report contains check $id more than once: $Path" }
+        $seen[$id] = $true
+    }
+    return $doc
+}
+
+function Get-Comparison {
+    param(
+        [Parameter(Mandatory)]$Previous,
+        [Parameter(Mandatory)][object[]]$CurrentResults,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$CurrentTool,
+        [AllowEmptyString()][string]$CurrentComputer = '',
+        [bool]$CurrentElevated = $false,
+        [bool]$RedactText = $false
+    )
+    # Comparable means: present in both runs and evaluable in both runs. Skipped (for example
+    # not elevated), Error and missing checks are never counted as fixed or new; they are
+    # listed separately as not comparable, with the reason.
+    $evaluable = 'Pass', 'Warn', 'Fail', 'Info'
+    $prevMeta = Get-PropValue $Previous 'meta'
+    $prevById = @{}
+    foreach ($r in @((Get-PropValue $Previous 'results'))) {
+        $prevById[[string](Get-PropValue $r 'Id')] = $r
+    }
+    $currById = @{}
+    foreach ($r in @($CurrentResults)) {
+        $currById[[string](Get-PropValue $r 'Id')] = $r
+    }
+    $notes = New-Object System.Collections.Generic.List[string]
+    $prevTool = [string](Get-PropValue $prevMeta 'Tool')
+    if ($prevTool -and $prevTool -ne $CurrentTool) {
+        $notes.Add("Tool version differs: previous report '$prevTool', current run '$CurrentTool'.")
+    }
+    $prevElevated = Get-PropValue $prevMeta 'Elevated'
+    if ($null -ne $prevElevated -and [bool]$prevElevated -ne $CurrentElevated) {
+        $notes.Add("Elevation differs: previous report Elevated=$([bool]$prevElevated), current run Elevated=$CurrentElevated. Checks that need elevation can be Skipped in one run.")
+    }
+    $prevComputer = [string](Get-PropValue $prevMeta 'Computer')
+    $prevIsRedacted = $prevComputer -eq '<HOST>'
+    if ($prevIsRedacted) {
+        $notes.Add('Previous report was written with -Redact: whether it comes from this computer cannot be checked.')
+    }
+    elseif ($prevComputer -and $CurrentComputer -and $prevComputer -ne $CurrentComputer) {
+        if ($RedactText) { $notes.Add('Previous report was generated on a different computer (names redacted).') }
+        else { $notes.Add("Previous report was generated on a different computer: previous '$prevComputer', current '$CurrentComputer'.") }
+    }
+    $new = New-Object System.Collections.Generic.List[object]
+    $fixed = New-Object System.Collections.Generic.List[object]
+    $changed = New-Object System.Collections.Generic.List[object]
+    $notComparable = New-Object System.Collections.Generic.List[object]
+    $unchanged = 0
+    $ids = @(@($prevById.Keys) + @($currById.Keys) | Sort-Object -Unique)
+    foreach ($id in $ids) {
+        $p = $null; if ($prevById.ContainsKey($id)) { $p = $prevById[$id] }
+        $c = $null; if ($currById.ContainsKey($id)) { $c = $currById[$id] }
+        $pStatus = if ($null -ne $p) { [string](Get-PropValue $p 'Status') } else { '' }
+        $cStatus = if ($null -ne $c) { [string](Get-PropValue $c 'Status') } else { '' }
+        $reasons = New-Object System.Collections.Generic.List[string]
+        if ($null -eq $p) { $reasons.Add('missing in previous report') }
+        elseif ($pStatus -notin $evaluable) { $reasons.Add("previous status $pStatus (not evaluable)") }
+        if ($null -eq $c) { $reasons.Add('missing in current report') }
+        elseif ($cStatus -notin $evaluable) { $reasons.Add("current status $cStatus (not evaluable)") }
+        $titleSource = if ($null -ne $c) { $c } else { $p }
+        $title = [string](Get-PropValue $titleSource 'Title')
+        $severity = [string](Get-PropValue $titleSource 'Severity')
+        $prevEvidence = ''
+        if ($null -ne $p) {
+            $prevEvidence = [string](Get-PropValue $p 'Evidence')
+            if ($RedactText) {
+                # Protect-ReportText only knows the names of this computer and user. Account names and an older
+                # computer name in an unredacted earlier report would stay, so that text is left out completely.
+                if ($prevIsRedacted) { $prevEvidence = Protect-ReportText $prevEvidence }
+                else { $prevEvidence = '<redacted, see the previous report>' }
+                if ($null -eq $c) { $title = '<check is not in this run>' }
+            }
+        }
+        if ($reasons.Count) {
+            $notComparable.Add([pscustomobject][ordered]@{
+                    Id = $id; Title = $title; Severity = $severity
+                    PreviousStatus = $(if ($pStatus) { $pStatus } else { 'missing' })
+                    CurrentStatus  = $(if ($cStatus) { $cStatus } else { 'missing' })
+                    Reason         = ($reasons.ToArray() -join '; ')
+                })
+            continue
+        }
+        if ($pStatus -eq $cStatus) { $unchanged += 1; continue }
+        $item = [pscustomobject][ordered]@{
+            Id               = $id; Title = $title; Severity = $severity
+            PreviousStatus   = $pStatus; CurrentStatus = $cStatus
+            PreviousEvidence = $prevEvidence
+            Evidence         = [string](Get-PropValue $c 'Evidence')
+            Fix              = [string](Get-PropValue $c 'Fix')
+        }
+        if ($pStatus -in 'Warn', 'Fail' -and $cStatus -in 'Pass', 'Info') { $fixed.Add($item) }
+        elseif ($pStatus -in 'Pass', 'Info' -and $cStatus -in 'Warn', 'Fail') { $new.Add($item) }
+        else { $changed.Add($item) }
+    }
+    return [pscustomobject][ordered]@{
+        Notes          = $notes.ToArray()
+        Summary        = [ordered]@{
+            New            = $new.Count; Fixed = $fixed.Count; Changed = $changed.Count
+            Unchanged      = $unchanged; NotComparable = $notComparable.Count
+        }
+        New            = $new.ToArray()
+        Fixed          = $fixed.ToArray()
+        Changed        = $changed.ToArray()
+        UnchangedCount = $unchanged
+        NotComparable  = $notComparable.ToArray()
+    }
+}
+
 # ---------------------------------------------------------------------------
 # Context
 # ---------------------------------------------------------------------------
+
+# Validate the compare file before the actual run. A broken, foreign or missing file
+# ends the run here (exit 1); no check has run yet.
+if ($Compare) {
+    try { $script:PriorReport = Read-CompareReport $Compare }
+    catch {
+        Write-Host "ERROR: $($_.Exception.Message)" -ForegroundColor Red
+        exit 1
+    }
+}
+
+# The same for a target that can never hold the HTML report. Nothing is written yet.
+if ($Html) {
+    try { $htmlProblem = Get-HtmlTargetProblem $Html }
+    catch { $htmlProblem = "HTML target is not a valid path: $Html ($($_.Exception.Message))" }
+    if ($htmlProblem) {
+        Write-Host "ERROR: $htmlProblem" -ForegroundColor Red
+        exit 1
+    }
+}
 
 $cv = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
 $os = Get-CimInstance Win32_OperatingSystem
@@ -942,9 +1154,128 @@ if ($Redact) {
     $script:Meta['Computer'] = '<HOST>'; $script:Meta['User'] = '<USER>'
 }
 
+if ($null -ne $script:PriorReport) {
+    $script:CompareResult = @(Get-Comparison -Previous $script:PriorReport -CurrentResults $script:Results.ToArray() `
+        -CurrentTool ([string]$script:Meta.Tool) -CurrentComputer $env:COMPUTERNAME `
+        -CurrentElevated $script:IsAdmin -RedactText ([bool]$Redact)) | Select-Object -Last 1
+}
+
 function ConvertTo-MdCell([string]$Text) {
     if ($null -eq $Text) { return '' }
     return (($Text -replace '\|', '\|') -replace "`r?`n", '<br>')
+}
+
+function ConvertTo-MdForeignCell([string]$Text) {
+    # For the comparison section: the earlier report is a foreign file, so its values must not
+    # become HTML, images or links when the Markdown is rendered.
+    if ($null -eq $Text) { return '' }
+    return (ConvertTo-MdCell ($Text -replace '&', '&amp;' -replace '<', '&lt;' -replace '>', '&gt;' -replace '\[', '&#91;'))
+}
+
+function Get-HtmlReport {
+    # Standalone HTML: no JavaScript, no external resources, every value escaped.
+    # Findings are sorted by severity (Critical first), then by status, then by Id.
+    $res = $script:Results.ToArray()
+    $statusRank = @{ Fail = 4; Error = 3; Warn = 2; Info = 1; Pass = 0; Skipped = 0 }
+    $sorted = @($res | Sort-Object @{ Expression = { $script:SeverityRank[$_.Severity] }; Descending = $true },
+        @{ Expression = { $statusRank[$_.Status] }; Descending = $true }, Id)
+    $counts = @{}; foreach ($s in 'Pass', 'Warn', 'Fail', 'Info', 'Skipped', 'Error') { $counts[$s] = @($res | Where-Object { $_.Status -eq $s }).Count }
+    $h = New-Object System.Collections.Generic.List[string]
+    $h.Add('<!DOCTYPE html>')
+    $h.Add('<html lang="en">')
+    $h.Add('<head>')
+    $h.Add('<meta charset="utf-8">')
+    $h.Add('<meta name="viewport" content="width=device-width, initial-scale=1">')
+    $h.Add('<title>' + (ConvertTo-HtmlText "Windows security audit: $($script:Meta.Computer)") + '</title>')
+    $h.Add('<style>')
+    $h.Add(@'
+:root { color-scheme: light dark; --bg: #ffffff; --fg: #111111; --muted: #555555; --line: #cccccc; --head: #eeeeee; --accent: #0b5cad; }
+@media (prefers-color-scheme: dark) { :root { --bg: #16181d; --fg: #e8e8e8; --muted: #aaaaaa; --line: #444444; --head: #23262e; --accent: #7db8f0; } }
+* { box-sizing: border-box; }
+body { margin: 0; padding: 16px; background: var(--bg); color: var(--fg); font-family: system-ui, "Segoe UI", Arial, sans-serif; line-height: 1.45; }
+main { max-width: 1100px; margin: 0 auto; }
+h1 { font-size: 1.4rem; overflow-wrap: anywhere; }
+h2 { font-size: 1.1rem; margin-top: 28px; }
+a { color: var(--accent); }
+.table-wrap { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; min-width: 860px; font-size: 0.92rem; }
+th, td { border: 1px solid var(--line); padding: 6px 8px; text-align: left; vertical-align: top; overflow-wrap: anywhere; }
+th, td:nth-child(-n+4) { white-space: nowrap; }
+th { background: var(--head); }
+dl.meta { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; }
+dl.meta dt { font-weight: 600; }
+dl.meta dd { margin: 0; overflow-wrap: anywhere; }
+.score { font-size: 1.05rem; }
+.muted { color: var(--muted); }
+@media (max-width: 600px) { body { padding: 10px; } table { font-size: 0.85rem; } th, td { padding: 5px 6px; } dl.meta { grid-template-columns: 1fr; gap: 0; } }
+'@)
+    $h.Add('</style>')
+    $h.Add('</head>')
+    $h.Add('<body>')
+    $h.Add('<main>')
+    $h.Add('<h1>' + (ConvertTo-HtmlText "Windows security audit: $($script:Meta.Computer)") + '</h1>')
+    $h.Add('<dl class="meta">')
+    foreach ($k in $script:Meta.Keys) {
+        $h.Add('<dt>' + (ConvertTo-HtmlText ([string]$k)) + '</dt><dd>' + (ConvertTo-HtmlText ([string]$script:Meta[$k])) + '</dd>')
+    }
+    $h.Add('</dl>')
+    $h.Add('<p class="score">' + (ConvertTo-HtmlText "Score: $score / 100") + '</p>')
+    $h.Add('<p>' + (ConvertTo-HtmlText "Pass $($counts.Pass), Warn $($counts.Warn), Fail $($counts.Fail), Info $($counts.Info), Skipped $($counts.Skipped), Error $($counts.Error).") + '</p>')
+    $h.Add('<p class="muted">' + (ConvertTo-HtmlText 'Score = weighted share of passed checks (Warn counts half; Info, Skipped and Error are not scored). It is a heuristic, not a certification.') + '</p>')
+    if ($null -ne $script:CompareResult) {
+        $cmp = $script:CompareResult
+        $h.Add('<h2>' + (ConvertTo-HtmlText 'Comparison with previous report') + '</h2>')
+        $cmpNotes = @(Get-PropValue $cmp 'Notes' | Where-Object { $null -ne $_ })
+        foreach ($note in $cmpNotes) { $h.Add('<p>' + (ConvertTo-HtmlText ([string]$note)) + '</p>') }
+        $h.Add('<p>' + (ConvertTo-HtmlText "New findings: $($cmp.Summary.New). Fixed findings: $($cmp.Summary.Fixed). Status changed: $($cmp.Summary.Changed). Unchanged: $($cmp.UnchangedCount). Not comparable: $($cmp.Summary.NotComparable).") + '</p>')
+        $sections = @(
+            [pscustomobject]@{ Name = 'New findings'; Items = @($cmp.New) },
+            [pscustomobject]@{ Name = 'Fixed findings'; Items = @($cmp.Fixed) },
+            [pscustomobject]@{ Name = 'Status changed'; Items = @($cmp.Changed) }
+        )
+        foreach ($section in $sections) {
+            $items = @($section.Items)
+            $h.Add('<h3>' + (ConvertTo-HtmlText ("$($section.Name) ($($items.Count))")) + '</h3>')
+            if ($items.Count) {
+                $h.Add('<div class="table-wrap"><table>')
+                $h.Add('<tr><th>ID</th><th>Severity</th><th>Previous</th><th>Current</th><th>Check</th><th>Evidence</th><th>Fix</th></tr>')
+                foreach ($r in $items) {
+                    $ev = if ($section.Name -eq 'Fixed findings') { [string]$r.PreviousEvidence } else { [string]$r.Evidence }
+                    $h.Add('<tr><td>' + (ConvertTo-HtmlText $r.Id) + '</td><td>' + (ConvertTo-HtmlText $r.Severity) + '</td><td>' +
+                        (ConvertTo-HtmlText $r.PreviousStatus) + '</td><td>' + (ConvertTo-HtmlText $r.CurrentStatus) + '</td><td>' +
+                        (ConvertTo-HtmlText $r.Title) + '</td><td>' + (ConvertTo-HtmlText $ev) + '</td><td>' + (ConvertTo-HtmlText $r.Fix) + '</td></tr>')
+                }
+                $h.Add('</table></div>')
+            }
+            else { $h.Add('<p>' + (ConvertTo-HtmlText 'None.') + '</p>') }
+        }
+        $h.Add('<h3>' + (ConvertTo-HtmlText "Not comparable ($($cmp.Summary.NotComparable))") + '</h3>')
+        if (@($cmp.NotComparable).Count) {
+            $h.Add('<div class="table-wrap"><table>')
+            $h.Add('<tr><th>ID</th><th>Severity</th><th>Previous</th><th>Current</th><th>Check</th><th>Reason</th></tr>')
+            foreach ($r in @($cmp.NotComparable)) {
+                $h.Add('<tr><td>' + (ConvertTo-HtmlText $r.Id) + '</td><td>' + (ConvertTo-HtmlText $r.Severity) + '</td><td>' +
+                    (ConvertTo-HtmlText $r.PreviousStatus) + '</td><td>' + (ConvertTo-HtmlText $r.CurrentStatus) + '</td><td>' +
+                    (ConvertTo-HtmlText $r.Title) + '</td><td>' + (ConvertTo-HtmlText $r.Reason) + '</td></tr>')
+            }
+            $h.Add('</table></div>')
+        }
+        else { $h.Add('<p>' + (ConvertTo-HtmlText 'None.') + '</p>') }
+    }
+    $h.Add('<h2>' + (ConvertTo-HtmlText "All checks ($($res.Count), sorted by severity)") + '</h2>')
+    $h.Add('<div class="table-wrap"><table>')
+    $h.Add('<tr><th>ID</th><th>Severity</th><th>Status</th><th>Category</th><th>Check</th><th>Evidence</th><th>Fix</th></tr>')
+    foreach ($r in $sorted) {
+        $h.Add('<tr><td>' + (ConvertTo-HtmlText $r.Id) + '</td><td>' + (ConvertTo-HtmlText $r.Severity) + '</td><td>' +
+            (ConvertTo-HtmlText $r.Status) + '</td><td>' + (ConvertTo-HtmlText $r.Category) + '</td><td>' +
+            (ConvertTo-HtmlText $r.Title) + '</td><td>' + (ConvertTo-HtmlText $r.Evidence) + '</td><td>' + (ConvertTo-HtmlText $r.Fix) + '</td></tr>')
+    }
+    $h.Add('</table></div>')
+    $h.Add('<p class="muted">' + (ConvertTo-HtmlText 'Generated by winsec-audit. The tool only reads system state; it changed nothing.') + '</p>')
+    $h.Add('</main>')
+    $h.Add('</body>')
+    $h.Add('</html>')
+    return ($h -join "`n")
 }
 
 function Write-Report {
@@ -973,6 +1304,45 @@ function Write-Report {
     }
     else { $md.Add('Nothing to act on.') }
     $md.Add('')
+    if ($null -ne $script:CompareResult) {
+        $cmp = $script:CompareResult
+        $md.Add('## Comparison with previous report')
+        $md.Add('')
+        $cmpNotes = @(Get-PropValue $cmp 'Notes' | Where-Object { $null -ne $_ })
+        foreach ($note in $cmpNotes) { $md.Add("- $(ConvertTo-MdForeignCell ([string]$note))") }
+        if ($cmpNotes.Count) { $md.Add('') }
+        $md.Add("New findings: $($cmp.Summary.New). Fixed findings: $($cmp.Summary.Fixed). Status changed: $($cmp.Summary.Changed). Unchanged: $($cmp.UnchangedCount). Not comparable: $($cmp.Summary.NotComparable).")
+        $md.Add('')
+        $sections = @(
+            [pscustomobject]@{ Name = 'New findings'; Items = @($cmp.New) },
+            [pscustomobject]@{ Name = 'Fixed findings'; Items = @($cmp.Fixed) },
+            [pscustomobject]@{ Name = 'Status changed'; Items = @($cmp.Changed) }
+        )
+        foreach ($section in $sections) {
+            $items = @($section.Items)
+            $md.Add("### $($section.Name) ($($items.Count))")
+            $md.Add('')
+            if ($items.Count) {
+                $md.Add('| ID | Severity | Previous | Current | Check | Evidence | Fix |'); $md.Add('| :--- | :--- | :--- | :--- | :--- | :--- | :--- |')
+                foreach ($r in $items) {
+                    $ev = if ($section.Name -eq 'Fixed findings') { [string]$r.PreviousEvidence } else { [string]$r.Evidence }
+                    $md.Add("| $(ConvertTo-MdCell $r.Id) | $(ConvertTo-MdCell $r.Severity) | $($r.PreviousStatus) | $($r.CurrentStatus) | $(ConvertTo-MdForeignCell $r.Title) | $(ConvertTo-MdForeignCell $ev) | $(ConvertTo-MdForeignCell $r.Fix) |")
+                }
+            }
+            else { $md.Add('None.') }
+            $md.Add('')
+        }
+        $md.Add("### Not comparable ($($cmp.Summary.NotComparable))")
+        $md.Add('')
+        if (@($cmp.NotComparable).Count) {
+            $md.Add('| ID | Severity | Previous | Current | Check | Reason |'); $md.Add('| :--- | :--- | :--- | :--- | :--- | :--- |')
+            foreach ($r in @($cmp.NotComparable)) {
+                $md.Add("| $(ConvertTo-MdCell $r.Id) | $(ConvertTo-MdCell $r.Severity) | $($r.PreviousStatus) | $($r.CurrentStatus) | $(ConvertTo-MdForeignCell $r.Title) | $(ConvertTo-MdForeignCell $r.Reason) |")
+            }
+        }
+        else { $md.Add('None.') }
+        $md.Add('')
+    }
     $md.Add('## All checks')
     foreach ($cat in @($res | ForEach-Object Category | Select-Object -Unique)) {
         $md.Add(''); $md.Add("### $cat"); $md.Add('')
@@ -984,9 +1354,31 @@ function Write-Report {
 
     Set-Content -LiteralPath (Join-Path $Directory 'report.md') -Value $md -Encoding UTF8
     $json = [ordered]@{ meta = $script:Meta; summary = $counts; results = $res }
+    if ($null -ne $script:CompareResult) { $json['compare'] = $script:CompareResult }
     Set-Content -LiteralPath (Join-Path $Directory 'report.json') -Value ($json | ConvertTo-Json -Depth 5) -Encoding UTF8
+    if ($Html) {
+        # The Markdown and JSON reports are already on disk: a failed HTML file must not hide the audit result.
+        $htmlText = Get-HtmlReport
+        try {
+            if ($Html -match '(?i)\.html?$') {
+                $htmlPath = $Html
+                $parent = Split-Path -Path $Html -Parent
+                if ($parent -and -not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
+            }
+            else {
+                New-Item -ItemType Directory -Path $Html -Force | Out-Null
+                $htmlPath = Join-Path $Html 'report.html'
+            }
+            Set-Content -LiteralPath $htmlPath -Value $htmlText -Encoding UTF8
+        }
+        catch {
+            $script:HtmlFailed = $true
+            Write-Host "ERROR: HTML report not written: $($_.Exception.Message)" -ForegroundColor Red
+        }
+    }
 }
 
+$script:HtmlFailed = $false
 $hostTag = if ($Redact) { 'host' } else { $env:COMPUTERNAME }
 $reportDir = Join-Path $OutputPath ('{0}-{1}' -f $hostTag, (Get-Date -Format 'yyyyMMdd_HHmmss'))
 Write-Report -Directory $reportDir
@@ -994,6 +1386,11 @@ Write-Report -Directory $reportDir
 if (-not $Quiet) {
     Write-Host ''
     Write-Host "Score $score/100 - report: $reportDir" -ForegroundColor White
+    if ($null -ne $script:CompareResult) {
+        Write-Host ("Comparison: {0} new, {1} fixed, {2} changed, {3} unchanged, {4} not comparable." -f `
+            $script:CompareResult.Summary.New, $script:CompareResult.Summary.Fixed, $script:CompareResult.Summary.Changed, `
+            $script:CompareResult.UnchangedCount, $script:CompareResult.Summary.NotComparable) -ForegroundColor White
+    }
     if (-not $script:IsAdmin) { Write-Host 'Some checks were skipped: run elevated for the full audit.' -ForegroundColor DarkGray }
 }
 
@@ -1002,4 +1399,5 @@ if ($FailOn -ne 'None') {
     $hit = @($script:Results | Where-Object { $_.Status -eq 'Fail' -and $script:SeverityRank[$_.Severity] -ge $threshold })
     if ($hit) { exit 3 }
 }
+if ($script:HtmlFailed) { exit 1 }
 exit 0

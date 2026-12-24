@@ -49,3 +49,7 @@ jobs:
         run: ./tests/Test-DefenderUnavailable.ps1
       - name: Check results for fixed inputs
         run: ./tests/Test-Evaluation.ps1
+      - name: Compare classification and compare-file validation
+        run: ./tests/Test-Compare.ps1
+      - name: HTML report (standalone, escaped, sorted by severity)
+        run: ./tests/Test-Html.ps1
