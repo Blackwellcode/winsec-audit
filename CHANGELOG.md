@@ -4,6 +4,19 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-24
+
+### Added
+- `-Compare <report.json>`: compares the run with an earlier JSON report and adds a section (Markdown, JSON `compare` property, and HTML) with new findings, fixed findings, changed status, the count of unchanged checks, and the checks that are not comparable. A check that is Skipped (for example not elevated), Error, or missing in either run is never counted as new or fixed; it is listed as not comparable with the reason. Different tool versions, elevation states and computers are noted as hints. The compare file is validated before the checks run; a missing, broken or foreign file ends the run with exit code 1 and no report. It is only read as data; its values are escaped in Markdown/HTML and redacted with `-Redact`.
+- `-Html <path>`: also writes a standalone HTML report. A value ending in `.html`/`.htm` is the file path; otherwise it is a folder and `report.html` is written into it. The file has no JavaScript and no external resources, follows light/dark via `prefers-color-scheme`, stays readable at 390 px width, lists findings sorted by severity, and HTML-escapes every value.
+
+### Changed
+- Tool version `1.1.0`. The JSON schema stays backward compatible; without `-Compare`/`-Html` the output is unchanged apart from the version in `meta.Tool`.
+
+### Tests
+- New `Test-Compare.ps1`: synthetic classification cases (including Skipped/Error/missing on either side), compare-file validation (broken, foreign, empty, duplicate IDs, invalid status, missing), and a full run with a crafted earlier report checked against an independently computed classification.
+- New `Test-Html.ps1`: escaping helper, file and folder HTML output, no script/external resources, compare values escaped, severity order.
+
 ## [1.0.0] - 2026-12-24
 
 First tagged release.

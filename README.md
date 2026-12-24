@@ -2,7 +2,7 @@
 
 [![ci](https://github.com/Blackwellcode/winsec-audit/actions/workflows/ci.yml/badge.svg)](https://github.com/Blackwellcode/winsec-audit/actions/workflows/ci.yml)
 
-Lightweight, **read-only** security audit for Windows 10/11 workstations. A single PowerShell script with no dependencies. It runs 49 checks and writes a Markdown and a JSON report.
+Lightweight, **read-only** security audit for Windows 10/11 workstations. A single PowerShell script with no dependencies. It runs 49 checks and writes a Markdown and a JSON report, optionally also a standalone HTML report.
 
 It never changes your system: no registry writes, no service or firewall changes, no scans, no repairs, no installs. That is enforced on every commit by a static AST guard plus a runtime test that fingerprints system state before and after the run.
 
@@ -37,6 +37,8 @@ Run it from an **elevated** PowerShell for the full audit. Without elevation, ad
 | `-Redact` | removes names of users, computer, domain and file servers, profile paths and SIDs; lists of accounts, hosts entries, exclusions and network adapters shrink to a number |
 | `-FailOn High` | exit code 3 if a check of that severity or higher failed (for scheduled runs/CI) |
 | `-OutputPath <dir>` | report location (default `.\reports\<host>-<timestamp>\`) |
+| `-Html <path>` | also write a standalone HTML report: a value ending in `.html`/`.htm` is the file path, otherwise it is a folder and `report.html` is written into it |
+| `-Compare <report.json>` | compare with an earlier JSON report (see below); exit code 1 if the file is missing, broken or not a winsec-audit report |
 | `-Quiet` | no console output |
 
 Windows marks a downloaded ZIP as coming from the internet; run the script with `-ExecutionPolicy Bypass` as shown above, or `Unblock-File .\winsec-audit.ps1` once.
@@ -58,6 +60,28 @@ Windows marks a downloaded ZIP as coming from the internet; run the script with 
 
 Each check reports `Pass`, `Warn`, `Fail`, `Info`, `Skipped` or `Error`, with evidence and a suggested fix. The **score** is the weighted share of passed checks (Warn counts half; Info/Skipped/Error are not scored). It is a heuristic, not a certification.
 
+## Comparing two reports
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\winsec-audit.ps1 -Html .\report.html -Compare .\previous-report.json
+```
+
+`-Compare` takes an earlier `report.json` from this tool. The new Markdown, JSON and HTML reports then contain a comparison section:
+
+- **New findings**: was `Pass`/`Info` before, is `Warn`/`Fail` now.
+- **Fixed findings**: was `Warn`/`Fail` before, is `Pass`/`Info` now.
+- **Status changed**: the status differs, but the check was a finding in both runs or a non-finding in both (for example `Fail` to `Warn`).
+- **Unchanged**: the count of comparable checks with the same status.
+- **Not comparable**: the check was `Skipped` (for example because the run was not elevated), `Error`, or missing in one of the two runs. Such checks are never counted as new or fixed; each one is listed with the reason.
+
+The section also notes, as hints, if the earlier report used a different tool version, a different elevation state, or a different computer. In JSON the section is the `compare` property (`Notes`, `Summary`, `New`, `Fixed`, `Changed`, `UnchangedCount`, `NotComparable`); without `-Compare` the JSON and Markdown output are unchanged.
+
+The compare file is validated before any check runs and is only ever read as data. A missing, unreadable, broken or foreign file (not a plausible report from this tool) ends the run with exit code 1 and no report. Values taken from it are escaped in Markdown (pipes and line breaks) and in HTML, and with `-Redact` they are redacted like the rest of the report.
+
+## HTML report
+
+`-Html <path>` writes one self-contained HTML file: no JavaScript, no external resources, light/dark colours follow the system setting (`prefers-color-scheme`), and the layout stays readable at a window width of 390 px. All checks are listed sorted by severity (Critical first), and every value is HTML-escaped, including values that come from a `-Compare` file.
+
 ## How it works
 
 ```mermaid
@@ -69,6 +93,7 @@ flowchart LR
     N["Native allowlist<br/>tpmtool · winget · dism · sfc"] -->|fixed arguments| C
     W --> MD["report.md"]
     W --> JS["report.json"]
+    W --> HT["report.html (-Html)"]
     subgraph CI["GitHub Actions: Windows PowerShell 5.1 and PowerShell 7"]
         G1["PSScriptAnalyzer"]
         G2["AST read-only guard"]
@@ -100,7 +125,7 @@ Side effects that remain: Windows itself writes to its own logs (`CBS.log`, `dis
 
 Reports contain host name, user name, account names, installed software and listening ports. They are written only to disk. The only network request the script makes is the `winget` source query, and `-SkipWinget` turns that off. Autostarts, services and tasks on network paths are reported but not opened. `reports/` is git-ignored.
 
-Use `-Redact` before sharing a report, and read it once yourself: names of software, services, scheduled tasks, firewall rules and certificates stay in it.
+Use `-Redact` before sharing a report, and read it once yourself: names of software, services, scheduled tasks, firewall rules and certificates stay in it. The same applies to values copied from a `-Compare` file into the new report; `-Redact` redacts those too.
 
 ## Development
 
@@ -110,9 +135,11 @@ Use `-Redact` before sharing a report, and read it once yourself: names of softw
 .\tests\Test-Smoke.ps1        # run + state fingerprint + report schema
 .\tests\Test-DefenderUnavailable.ps1  # missing Defender data must end as Error, never Pass
 .\tests\Test-Evaluation.ps1    # fixed inputs: open updates, damaged store, policies, -Redact
+.\tests\Test-Compare.ps1       # -Compare classification, not-comparable cases, invalid compare files
+.\tests\Test-Html.ps1          # -Html file/folder output, escaping, severity order, no script/external resources
 ```
 
-CI (`.github/workflows/ci.yml`) runs PSScriptAnalyzer and all five tests on `windows-latest` under Windows PowerShell 5.1 and PowerShell 7.
+CI (`.github/workflows/ci.yml`) runs PSScriptAnalyzer and all seven tests on `windows-latest` under Windows PowerShell 5.1 and PowerShell 7.
 
 Adding a check: call `Invoke-Check` with an `Id`, `Category`, `Title`, `Severity`, `Weight` and a body that returns `New-Finding Pass|Warn|Fail|Info "<evidence>" "<fix>"`. Use `-RequiresAdmin`/`-DeepOnly` where needed. The guard tells you if the body is not read-only.
 
