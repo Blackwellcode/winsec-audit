@@ -8,6 +8,20 @@ It never changes your system: no registry writes, no service or firewall changes
 
 ## Quick start
 
+Download `winsec-audit-<version>.zip` from the [latest release](https://github.com/Blackwellcode/winsec-audit/releases/latest), extract it and run in that folder:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\winsec-audit.ps1
+```
+
+To check the download first, compare the output of this command with `SHA256SUMS.txt` from the same release:
+
+```powershell
+Get-FileHash .\winsec-audit-*.zip -Algorithm SHA256
+```
+
+Or clone the repository:
+
 ```powershell
 git clone https://github.com/Blackwellcode/winsec-audit.git
 cd winsec-audit
@@ -19,19 +33,19 @@ Run it from an **elevated** PowerShell for the full audit. Without elevation, ad
 | Option | Effect |
 | :--- | :--- |
 | `-Deep` | adds `DISM /ScanHealth` and `sfc /verifyonly` (elevated, a few minutes; both only verify) |
-| `-SkipWinget` | no `winget upgrade` listing, so no network access at all |
-| `-Redact` | replaces user name, computer name and profile path in the report (for sharing) |
+| `-SkipWinget` | no `winget upgrade` listing, the only network request the script makes |
+| `-Redact` | removes names of users, computer, domain and file servers, profile paths and SIDs; lists of accounts, hosts entries, exclusions and network adapters shrink to a number |
 | `-FailOn High` | exit code 3 if a check of that severity or higher failed (for scheduled runs/CI) |
 | `-OutputPath <dir>` | report location (default `.\reports\<host>-<timestamp>\`) |
 | `-Quiet` | no console output |
 
-Downloaded the ZIP instead of cloning? Windows marks it as coming from the internet; run it with `-ExecutionPolicy Bypass` as shown above, or `Unblock-File .\winsec-audit.ps1` once.
+Windows marks a downloaded ZIP as coming from the internet; run the script with `-ExecutionPolicy Bypass` as shown above, or `Unblock-File .\winsec-audit.ps1` once.
 
 ## What it checks
 
 | Area | Checks |
 | :--- | :--- |
-| Patching | last successful update install, pending reboot |
+| Patching | age of the latest installed Windows update, pending reboot |
 | Microsoft Defender | real-time/tamper protection, signature age, scan age, cloud/PUA/network protection, ASR rules, exclusions, active threats, Smart App Control, email and removable drive scanning, extended cloud check |
 | Firewall | profiles and default inbound action, script interpreters reachable inbound on Public networks, network categories |
 | Network | SMBv1 (server; client feature when elevated), SMB signing and guest logons, RDP/NLA, WinRM/RemoteRegistry/sshd/Telnet/Remote Assistance, LLMNR/NetBIOS, listening ports, hosts file, Point and Print driver installation (PrintNightmare), legacy Telnet/TFTP clients |
@@ -84,7 +98,9 @@ Side effects that remain: Windows itself writes to its own logs (`CBS.log`, `dis
 
 ## Privacy
 
-Reports contain host name, user name, account names, installed software and listening ports. They are written only to disk. The script makes no network connection except the `winget` source query, and `-SkipWinget` turns that off. `reports/` is git-ignored; use `-Redact` before sharing a report.
+Reports contain host name, user name, account names, installed software and listening ports. They are written only to disk. The only network request the script makes is the `winget` source query, and `-SkipWinget` turns that off. Autostarts, services and tasks on network paths are reported but not opened. `reports/` is git-ignored.
+
+Use `-Redact` before sharing a report, and read it once yourself: names of software, services, scheduled tasks, firewall rules and certificates stay in it.
 
 ## Development
 
@@ -92,9 +108,11 @@ Reports contain host name, user name, account names, installed software and list
 .\tests\Test-ReadOnly.ps1     # static read-only guard
 .\tests\Test-GuardSelf.ps1    # guard negative tests
 .\tests\Test-Smoke.ps1        # run + state fingerprint + report schema
+.\tests\Test-DefenderUnavailable.ps1  # missing Defender data must end as Error, never Pass
+.\tests\Test-Evaluation.ps1    # fixed inputs: open updates, damaged store, policies, -Redact
 ```
 
-CI (`.github/workflows/ci.yml`) runs PSScriptAnalyzer and all four tests on `windows-latest` under Windows PowerShell 5.1 and PowerShell 7.
+CI (`.github/workflows/ci.yml`) runs PSScriptAnalyzer and all five tests on `windows-latest` under Windows PowerShell 5.1 and PowerShell 7.
 
 Adding a check: call `Invoke-Check` with an `Id`, `Category`, `Title`, `Severity`, `Weight` and a body that returns `New-Finding Pass|Warn|Fail|Info "<evidence>" "<fix>"`. Use `-RequiresAdmin`/`-DeepOnly` where needed. The guard tells you if the body is not read-only.
 

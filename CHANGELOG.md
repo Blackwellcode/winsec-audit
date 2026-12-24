@@ -4,6 +4,10 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-24
+
+First tagged release.
+
 ### Added
 - Five read-only checks carried over from the original manual audit (now 49):
   - DEF-09 email and removable drive scanning, extended cloud check (`CloudExtendedTimeout` 50 s);
@@ -11,16 +15,26 @@ All notable changes to this project are documented here. Format: [Keep a Changel
   - NET-09 legacy Telnet/TFTP clients (elevated; `EnablePending` counts as on);
   - LOG-04 maximum size of the Security, PowerShell and Defender event logs (a log that cannot be read or does not exist is reported as Info, not scored);
   - LOG-05 process creation auditing, proven by a recorded event 4688 (elevated; Retain log mode warns; a switch-off within the last 24 h is not detectable and the finding says so).
+
 ### Security
 - `dism`, `sfc` and `tpmtool` are started from `%SystemRoot%\System32` (Sysnative under 32-bit PowerShell) instead of being resolved through `PATH`.
 - `winget.exe` is taken from the installed App Installer package and must carry a valid Microsoft signature; the per-user execution alias on `PATH` is no longer used.
 
 ### Fixed
+- SW-01 (*winget*) reports packages whose name or version fills its column. Such a row ended the list, so open upgrades could show as **Pass**. A failed source or an unreadable table is **Warn**.
+- INT-02 (*DISM*) passes only on the known "healthy" text. A damaged component store passed on German Windows, and "cannot be repaired" passed in both languages.
+- OS-01 uses installed Windows packages only. The previous date also moved with Defender signatures and Store apps.
+- FW-01 and FW-02 read the effective firewall settings (group policy and MDM included); FW-02 also finds versioned interpreters such as `python3.12.exe`.
+- NET-03 follows the Remote Desktop policy values, which override the local setting.
+- LOG-03 treats PowerShell 2.0 with a pending activation as on, and a failed query ends as **Error**.
+- `-Redact` also removes domain and file server names, other profile folders and SIDs, and replaces lists of accounts, hosts entries, exclusions and network adapters with their number.
+- Files on network paths are reported and no longer opened.
 - `powershell -File .\winsec-audit.ps1` (the README quick start) and `powershell -File .\tests\Test-ReadOnly.ps1` failed under Windows PowerShell 5.1 with a `Join-Path` error: with `[CmdletBinding()]`, `$PSScriptRoot` is empty while param defaults are evaluated. Both defaults are now resolved in the script body.
 - DEF-07 (*No active threats*) reports **Error** when the Defender threat query fails instead of reporting **Pass**.
 - Unreadable Defender data no longer yields a false **Pass**: `Get-MpPreference` is queried separately from `Get-MpComputerStatus`, DEF-04/05/06/09 require readable preferences, and DEF-02/03/04/09 end as **Error** when a value is not reported (a `$null` cast to 0/False used to pass).
 
 ### Tests
+- New `Test-Evaluation.ps1`: runs single check bodies with fixed inputs and covers the fixes above.
 - Read-only guard: `Write-*` is limited to Host/Output/Verbose/Warning/Error/Information (`Write-EventLog` and `Write-Progress` fail); `New-Object` and `::new()` of file and stream types are rejected; the method deny list adds `Create`, `Copy`, `Move`, `Replace`, `OpenWrite`, `CreateDirectory`, `Stop`, `Terminate`, `ChangeStartMode` and `Remove`.
 - Guard self-test: one negative sample per new rule (32 samples), runs the guard under the same PowerShell edition, `-WorkDir` for the sample files.
 - Smoke test: every `Invoke-Check` declared in the script must appear exactly once in `report.json`; parse errors of the script fail the test.
