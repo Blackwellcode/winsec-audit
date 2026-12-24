@@ -281,6 +281,8 @@ function ConvertTo-HtmlText([string]$Text) {
 
 function Get-HtmlTargetProblem([string]$Path) {
     # Returns a message if the -Html target cannot be written, otherwise nothing. Read-only check.
+    # PowerShell 7 accepts these characters in path functions and would fail only when writing.
+    if (($Path -replace '^[\\/]{2}\?[\\/]', '') -match '[<>"|?*\x00-\x1F]') { return "HTML target is not a valid path: $Path" }
     $isFile = $Path -match '(?i)\.html?$'
     $file = if ($isFile) { $Path } else { Join-Path $Path 'report.html' }
     if (Test-Path -LiteralPath $file -PathType Container) { return "HTML target is a folder: $file" }
