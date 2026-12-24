@@ -15,10 +15,12 @@
     Adds DISM /ScanHealth and sfc /verifyonly (elevated, several minutes). Both only verify.
 
 .PARAMETER SkipWinget
-    Skips the winget upgrade listing (no network access at all).
+    Skips the winget upgrade listing, the only network request this script makes.
 
 .PARAMETER Redact
-    Replaces user name, computer name and profile path in the report.
+    Replaces user, computer, domain and file server names, profile paths and SIDs, and shows only the number of
+    accounts, hosts entries, Defender exclusions and network adapters. Software, service and task names stay:
+    read the report before sharing it.
 
 .PARAMETER FailOn
     Exit code 3 if a check failed with at least this severity. Default: None (always exit 0).
@@ -44,7 +46,7 @@ $ErrorActionPreference = 'Stop'
 # empty while it evaluates param defaults under "powershell -File", and Join-Path then fails.
 if (-not $OutputPath) { $OutputPath = Join-Path $PSScriptRoot 'reports' }
 
-$script:Version = '0.1.0'
+$script:Version = '1.0.0'
 $script:Results = New-Object System.Collections.Generic.List[object]
 $script:SigCache = @{}
 $script:SeverityRank = @{ Info = 0; Low = 1; Medium = 2; High = 3; Critical = 4 }
@@ -143,7 +145,16 @@ function Resolve-Executable([string]$CommandLine) {
     return $c
 }
 
+function Test-NetworkPath([string]$Path) {
+    # UNC paths (also \\?\UNC\...) and mapped network drives. Opening one would contact a server.
+    if ($Path -match '^[\\/]{2}[?.][\\/]UNC[\\/]') { return $true }
+    if ($Path -match '^[\\/]{2}[^?.\\/]') { return $true }
+    if ($Path -match '^([a-zA-Z]):') { return ([IO.DriveInfo]$Matches[1]).DriveType.ToString() -eq 'Network' }
+    return $false
+}
+
 function Get-SignatureState([string]$Path) {
+    if ($Path -and (Test-NetworkPath $Path)) { return 'network path, not opened' }
     if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return 'Missing' }
     $k = $Path.ToLowerInvariant()
     if (-not $script:SigCache.ContainsKey($k)) {
@@ -212,6 +223,30 @@ function Join-Limited([object[]]$Items, [int]$Max = 12) {
     return $shown
 }
 
+function Join-Private([object[]]$Items, [int]$Max = 12) {
+    # For lists that identify people or internal systems: with -Redact only the number is shown.
+    if ($Redact) { return "<$(@($Items).Count) redacted>" }
+    return Join-Limited $Items $Max
+}
+
+function Protect-ReportText([string]$Text) {
+    # Order matters: the own profile path before other profiles, both before the bare user name.
+    $t = $Text
+    if ($env:USERPROFILE) { $t = $t -replace ([regex]::Escape($env:USERPROFILE) + '(?=[\\/;"|]|$)'), '<PROFILE>' }
+    $t = $t -replace '(?i)([a-z]:[\\/]Users[\\/])(?!Public\b|Default\b|All Users\b|<)[^\\/;"|]+', '$1<USER>'
+    $t = $t -replace '(?i)(\\\\[?.]\\UNC\\)[^\\\s]+', '$1<SERVER>'
+    $t = $t -replace '(?<![\\/\w:.])//(?![?.]/)[^\\/\s]+', '//<SERVER>'
+    $t = $t -replace '(?<![\\\w:.])\\\\(?![?.]\\)[^\\\s]+', '\\<SERVER>'
+    $t = $t -replace 'S-1-(5-21|12-1)-[\d-]+', '<SID>'
+    # Names only as whole words (digits and _ may follow), so that a user called Max does not change "maximum".
+    # "<" before the name: a placeholder that is already set.
+    $names = @(@($env:COMPUTERNAME, '<HOST>'), @($env:USERDOMAIN, '<DOMAIN>'), @($env:USERNAME, '<USER>'))
+    foreach ($n in $names) {
+        if ($n[0]) { $t = $t -replace ('(?<![\p{L}<])' + [regex]::Escape($n[0]) + '(?!\p{L})'), $n[1] }
+    }
+    return $t
+}
+
 # ---------------------------------------------------------------------------
 # Context
 # ---------------------------------------------------------------------------
@@ -257,15 +292,13 @@ if (-not $Quiet) {
 # ---------------------------------------------------------------------------
 
 Invoke-Check -Id 'OS-01' -Category 'Patching' -Title 'Windows updates installed recently' -Severity 'High' -Weight 10 -Body {
-    $dates = @()
+    # Installed Windows packages only. The Windows Update "last success" date also moves with Defender signatures
+    # and Store apps, so it would hide missing monthly updates.
     $hf = Get-HotFix | Where-Object { $_.InstalledOn } | Sort-Object InstalledOn -Descending | Select-Object -First 1
-    if ($hf) { $dates += [datetime]$hf.InstalledOn }
-    $wu = (New-Object -ComObject Microsoft.Update.AutoUpdate).Results.LastInstallationSuccessDate
-    if ($wu -and ([datetime]$wu).Year -gt 2000) { $dates += [datetime]$wu }
-    if (-not $dates) { return New-Finding Warn 'No update install date found.' 'Run Windows Update.' }
-    $last = ($dates | Sort-Object -Descending)[0]
+    if (-not $hf) { return New-Finding Warn 'No installed Windows update with a date found.' 'Run Windows Update.' }
+    $last = [datetime]$hf.InstalledOn
     $age = [int]((Get-Date) - $last).TotalDays
-    $ev = "$($script:Meta.OS); last successful update install $($last.ToString('yyyy-MM-dd')) ($age days ago)."
+    $ev = "$($script:Meta.OS); latest Windows update $($hf.HotFixID) installed $($last.ToString('yyyy-MM-dd')) ($age days ago)."
     if ($age -le 35) { return New-Finding Pass $ev }
     if ($age -le 60) { return New-Finding Warn $ev 'Install pending Windows updates.' }
     New-Finding Fail $ev 'Install pending Windows updates; at least one monthly security update is missing.'
@@ -357,7 +390,7 @@ Invoke-Check -Id 'DEF-06' -Category 'Defender' -Title 'No Defender exclusions' -
         foreach ($v in @(Get-PropValue $p $n)) { if ($v) { $ex += "$n=$v" } }
     }
     if (-not $ex) { return New-Finding Pass 'No exclusions configured.' }
-    New-Finding Warn "$($ex.Count) exclusion(s): $(Join-Limited $ex)" 'Remove exclusions that are not strictly required (Remove-MpPreference).'
+    New-Finding Warn "$($ex.Count) exclusion(s): $(Join-Private $ex)" 'Remove exclusions that are not strictly required (Remove-MpPreference).'
 }
 
 Invoke-Check -Id 'DEF-07' -Category 'Defender' -Title 'No active threats' -Severity 'Critical' -Weight 6 -Body {
@@ -407,7 +440,9 @@ Invoke-Check -Id 'DEF-09' -Category 'Defender' -Title 'Email and removable drive
 # ---------------------------------------------------------------------------
 
 Invoke-Check -Id 'FW-01' -Category 'Firewall' -Title 'Firewall on for all profiles, inbound blocked by default' -Severity 'Critical' -Weight 8 -Body {
-    $profiles = @(Get-NetFirewallProfile)
+    # ActiveStore = effective settings including group policy and MDM; the default store shows local settings only
+    $profiles = @(Get-NetFirewallProfile -PolicyStore ActiveStore)
+    if (-not $profiles) { throw 'No effective firewall profile reported.' }
     $bad = @($profiles | Where-Object { $_.Enabled.ToString() -eq 'False' -or $_.DefaultInboundAction.ToString() -eq 'Allow' })
     $ev = ($profiles | ForEach-Object { "$($_.Name): enabled=$($_.Enabled), inbound=$($_.DefaultInboundAction)" }) -join '; '
     if ($bad) { return New-Finding Fail $ev 'Set-NetFirewallProfile -All -Enabled True -DefaultInboundAction Block' }
@@ -415,9 +450,9 @@ Invoke-Check -Id 'FW-01' -Category 'Firewall' -Title 'Firewall on for all profil
 }
 
 Invoke-Check -Id 'FW-02' -Category 'Firewall' -Title 'No script interpreters reachable inbound on Public networks' -Severity 'Medium' -Weight 5 -Body {
-    $pattern = '(?i)\\(powershell|pwsh|python\d*|pythonw|node|java|javaw|cmd|wscript|cscript|mshta|ruby|perl|php|bash|wsl)\.exe$'
+    $pattern = '(?i)\\(powershell|pwsh|pythonw?[\d.]*|node|java|javaw|cmd|wscript|cscript|mshta|ruby|perl|php|bash|wsl)\.exe$'
     $hits = @()
-    foreach ($rule in @(Get-NetFirewallRule -Direction Inbound -Action Allow -Enabled True | Where-Object { $_.Profile.ToString() -match 'Public|Any' })) {
+    foreach ($rule in @(Get-NetFirewallRule -PolicyStore ActiveStore -Direction Inbound -Action Allow -Enabled True | Where-Object { $_.Profile.ToString() -match 'Public|Any' })) {
         # per-rule association: the -All enumeration of address filters is denied without elevation
         $prog = ($rule | Get-NetFirewallApplicationFilter).Program
         if ($prog -notmatch $pattern) { continue }
@@ -430,7 +465,7 @@ Invoke-Check -Id 'FW-02' -Category 'Firewall' -Title 'No script interpreters rea
 }
 
 Invoke-Check -Id 'FW-03' -Category 'Firewall' -Title 'Network categories' -Severity 'Info' -Body {
-    $p = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue | ForEach-Object { "$($_.InterfaceAlias): $($_.NetworkCategory)" })
+    $p = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue | ForEach-Object { "$(Join-Private @($_.InterfaceAlias)): $($_.NetworkCategory)" })
     New-Finding Info "$(Join-Limited $p). Public is the safer category for untrusted networks."
 }
 
@@ -460,8 +495,12 @@ Invoke-Check -Id 'NET-02' -Category 'Network' -Title 'SMB signing required, no i
 }
 
 Invoke-Check -Id 'NET-03' -Category 'Network' -Title 'Remote Desktop off or protected by NLA' -Severity 'High' -Weight 4 -Body {
-    $deny = Get-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server' 'fDenyTSConnections'
-    $nla = Get-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' 'UserAuthentication'
+    # A policy value overrides the local setting
+    $policy = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
+    $deny = Get-RegValue $policy 'fDenyTSConnections'
+    if ($null -eq $deny) { $deny = Get-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server' 'fDenyTSConnections' }
+    $nla = Get-RegValue $policy 'UserAuthentication'
+    if ($null -eq $nla) { $nla = Get-RegValue 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' 'UserAuthentication' }
     if ($deny -eq 1) { return New-Finding Pass 'Remote Desktop disabled.' }
     if ($nla -eq 1) { return New-Finding Warn 'Remote Desktop enabled with Network Level Authentication.' 'Disable RDP if unused; never expose 3389 to the internet.' }
     New-Finding Fail 'Remote Desktop enabled WITHOUT Network Level Authentication.' 'Enable NLA or disable Remote Desktop.'
@@ -500,8 +539,8 @@ Invoke-Check -Id 'NET-07' -Category 'Network' -Title 'Hosts file not redirecting
     $path = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
     $entries = @(Get-Content -LiteralPath $path | ForEach-Object { ($_ -replace '#.*$', '').Trim() } | Where-Object { $_ })
     $sec = @($entries | Where-Object { $_ -match '(?i)(microsoft|windowsupdate|msftncsi|defender|smartscreen|avast|kaspersky|eset|bitdefender|malwarebytes|virustotal)' })
-    if ($sec) { return New-Finding Fail "Suspicious entries: $(Join-Limited $sec)" 'Remove entries that block or redirect security/update domains.' }
-    New-Finding Pass "$($entries.Count) active entr(y/ies). $(Join-Limited $entries 5)"
+    if ($sec) { return New-Finding Fail "Suspicious entries: $(Join-Private $sec)" 'Remove entries that block or redirect security/update domains.' }
+    New-Finding Pass "$($entries.Count) active entr(y/ies). $(Join-Private $entries 5)"
 }
 
 Invoke-Check -Id 'NET-08' -Category 'Network' -Title 'Point and Print: printer drivers installed by administrators only' -Severity 'High' -Weight 3 -Body {
@@ -542,7 +581,7 @@ Invoke-Check -Id 'ACC-01' -Category 'Accounts' -Title 'User Account Control enfo
 Invoke-Check -Id 'ACC-02' -Category 'Accounts' -Title 'Built-in Administrator and Guest disabled' -Severity 'Medium' -Weight 3 -Body {
     $users = @(Get-CimInstance Win32_UserAccount -Filter 'LocalAccount=True')
     $on = @($users | Where-Object { $_.SID -match '-50[01]$' -and -not $_.Disabled } | ForEach-Object Name)
-    if ($on) { return New-Finding Fail "Enabled: $($on -join ', ')." 'Disable the built-in Administrator/Guest account.' }
+    if ($on) { return New-Finding Fail "Enabled: $(Join-Private $on)." 'Disable the built-in Administrator/Guest account.' }
     New-Finding Pass 'Built-in Administrator and Guest are disabled.'
 }
 
@@ -550,7 +589,7 @@ Invoke-Check -Id 'ACC-03' -Category 'Accounts' -Title 'Few local administrators'
     $grp = Get-CimInstance Win32_Group -Filter "LocalAccount=True AND SID='S-1-5-32-544'"
     $members = @(Get-CimAssociatedInstance -InputObject $grp -Association Win32_GroupUser)
     $active = @($members | Where-Object { -not (Get-PropValue $_ 'Disabled') } | ForEach-Object { "$($_.Domain)\$($_.Name)" })
-    $ev = "$($active.Count) enabled member(s): $(Join-Limited $active)"
+    $ev = "$($active.Count) enabled member(s): $(Join-Private $active)"
     if ($active.Count -le 2) { return New-Finding Pass $ev }
     New-Finding Warn $ev 'Use a standard account for daily work; keep the Administrators group minimal.'
 }
@@ -563,7 +602,7 @@ Invoke-Check -Id 'ACC-04' -Category 'Accounts' -Title 'No auto-logon password in
 
 Invoke-Check -Id 'ACC-05' -Category 'Accounts' -Title 'Enabled local accounts' -Severity 'Info' -Body {
     $u = @(Get-CimInstance Win32_UserAccount -Filter 'LocalAccount=True' | Where-Object { -not $_.Disabled } | ForEach-Object Name)
-    New-Finding Info "$($u.Count) enabled: $(Join-Limited $u). Review accounts you do not recognise."
+    New-Finding Info "$($u.Count) enabled: $(Join-Private $u). Review accounts you do not recognise."
 }
 
 # ---------------------------------------------------------------------------
@@ -659,9 +698,8 @@ Invoke-Check -Id 'LOG-02' -Category 'Logging' -Title 'Execution policy not Unres
 }
 
 Invoke-Check -Id 'LOG-03' -Category 'Logging' -Title 'PowerShell 2.0 engine removed' -Severity 'Medium' -Weight 3 -RequiresAdmin -Body {
-    $f = Get-WindowsOptionalFeature -Online -FeatureName MicrosoftWindowsPowerShellV2Root -ErrorAction SilentlyContinue
-    if ($f -and $f.State.ToString() -eq 'Enabled') { return New-Finding Fail 'PowerShell 2.0 is enabled (bypasses logging and AMSI).' 'Disable-WindowsOptionalFeature -Online -FeatureName MicrosoftWindowsPowerShellV2Root' }
-    $state = if ($f) { $f.State } else { 'not present' }
+    $state = Get-OptionalFeatureState 'MicrosoftWindowsPowerShellV2Root'
+    if ($state -in $script:ActiveFeatureStates) { return New-Finding Fail "PowerShell 2.0: $state (bypasses logging and AMSI)." 'Disable-WindowsOptionalFeature -Online -FeatureName MicrosoftWindowsPowerShellV2Root' }
     New-Finding Pass "PowerShell 2.0: $state."
 }
 
@@ -758,8 +796,10 @@ Invoke-Check -Id 'PER-02' -Category 'Persistence' -Title 'Third-party scheduled 
             if ($sig -ne 'Valid') { $issues += "$label -> $exe [$sig]"; continue }
             $taskArgs = [string](Get-PropValue $a 'Arguments')
             if ($exe -match $hostPattern -and $taskArgs) {
-                $m = [regex]::Match([Environment]::ExpandEnvironmentVariables($taskArgs), '(?i)([a-z]:\\[^"]+?\.(vbs|js|ps1|bat|cmd|hta))')
-                if ($m.Success -and -not (Test-Path -LiteralPath $m.Groups[1].Value)) { $issues += "$label -> script missing: $($m.Groups[1].Value)" }
+                $m = [regex]::Match([Environment]::ExpandEnvironmentVariables($taskArgs), '(?i)((?:[a-z]:\\|(?<![\\/:\w])[\\/]{2})[^"]+?\.(vbs|js|ps1|bat|cmd|hta))')
+                if (-not $m.Success) { continue }
+                if (Test-NetworkPath $m.Groups[1].Value) { $issues += "$label -> $($m.Groups[1].Value) [network path, not opened]" }
+                elseif (-not (Test-Path -LiteralPath $m.Groups[1].Value)) { $issues += "$label -> script missing: $($m.Groups[1].Value)" }
             }
         }
     }
@@ -824,15 +864,26 @@ Invoke-Check -Id 'SW-01' -Category 'Software' -Title 'Installed software up to d
     $sep = -1
     for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i] -match '^-{10,}') { $sep = $i; break } }
     if ($sep -lt 0) {
-        if ($r.ExitCode -eq 0) { return New-Finding Pass "No upgrades listed. $(($lines | Select-Object -Last 1))" }
+        $failed = $r.Text -match '(?i)failed|fehler|0x8[0-9a-f]{7}'
+        if ($r.ExitCode -eq 0 -and -not $failed) { return New-Finding Pass "No upgrades listed. $(($lines | Select-Object -Last 1))" }
         return New-Finding Warn "winget exit code $($r.ExitCode): $(Join-Limited ($lines | Select-Object -Last 3) 3)" 'Run "winget upgrade" once interactively (source agreements).'
     }
+    # Columns start where the header words start. A value that fills its column is followed by a single space,
+    # so the spacing inside a row says nothing: every line up to the "<n> upgrades available" footer is a package.
+    $starts = @()
+    if ($sep -gt 0) { $starts = @([regex]::Matches($lines[$sep - 1], '(?<=\s)\S+') | ForEach-Object Index) }
     $pkgs = @()
     for ($i = $sep + 1; $i -lt $lines.Count; $i++) {
-        if ($lines[$i] -match '^\d+\s' -or $lines[$i] -notmatch '\S\s{2,}\S') { break }
-        $pkgs += ($lines[$i] -replace '\s{2,}', ' | ')
+        $line = $lines[$i]
+        $aligned = $starts.Count -ge 3
+        foreach ($p in @($starts | Select-Object -First 3)) {
+            if ($line.Length -le $p -or $line[$p - 1] -ne ' ' -or $line[$p] -eq ' ') { $aligned = $false }
+        }
+        if (-not $aligned -and $line -match '^\d+\s') { break }
+        if ($aligned) { foreach ($p in @($starts | Sort-Object -Descending)) { if ($line.Length -gt $p -and $line[$p - 1] -eq ' ') { $line = $line.Substring(0, $p).TrimEnd() + ' | ' + $line.Substring($p) } } }
+        $pkgs += ($line -replace '\s{2,}', ' | ')
     }
-    if (-not $pkgs) { return New-Finding Pass 'No upgrades listed.' }
+    if (-not $pkgs) { return New-Finding Warn 'winget printed an upgrade table that could not be read.' 'Run "winget upgrade" once interactively.' }
     $ev = "$($pkgs.Count) upgrade(s) available: $(Join-Limited $pkgs 15)"
     $fix = 'Review and run: winget upgrade --id <Id>. Prioritise browsers, runtimes (.NET, Java, Python), Git, archivers, media players, VPN/remote tools.'
     if ($pkgs.Count -le 5) { return New-Finding Warn $ev $fix }
@@ -854,8 +905,12 @@ Invoke-Check -Id 'INT-02' -Category 'Integrity' -Title 'Component store healthy 
     $r = Invoke-ReadOnlyNative DismScan
     $last = ($r.Text -split "`n" | Where-Object { $_.Trim() } | Select-Object -Last 2) -join ' '
     if ($r.ExitCode -ne 0) { return New-Finding Fail "Exit code $($r.ExitCode): $last" 'DISM /Online /Cleanup-Image /RestoreHealth (elevated).' }
-    if ($r.Text -match '(?i)repairable|reparierbar') { return New-Finding Fail $last 'DISM /Online /Cleanup-Image /RestoreHealth (elevated).' }
-    New-Finding Pass $last
+    # DISM returns exit code 0 for a damaged store too: only the known "healthy" text passes (en, de)
+    if ($r.Text -match '(?i)No component store corruption detected|keine Komponentenspeicherbesch') { return New-Finding Pass $last }
+    if ($r.Text -match '(?i)component store (is repairable|cannot be repaired)|Komponentenspeicher kann (nicht )?repariert werden') {
+        return New-Finding Fail $last 'DISM /Online /Cleanup-Image /RestoreHealth (elevated).'
+    }
+    New-Finding Warn "Output not recognised: $last" 'Run DISM /Online /Cleanup-Image /ScanHealth and read the result (elevated).'
 }
 
 Invoke-Check -Id 'INT-03' -Category 'Integrity' -Title 'Protected system files intact (sfc /verifyonly)' -Severity 'Medium' -Weight 3 -RequiresAdmin -DeepOnly -Body {
@@ -883,17 +938,7 @@ $script:Meta['Score'] = $score
 $script:Meta['ScoredWeight'] = $possible
 
 if ($Redact) {
-    $pairs = @(
-        @{ From = $env:USERPROFILE; To = '<PROFILE>' }, @{ From = $env:COMPUTERNAME; To = '<HOST>' }, @{ From = $env:USERNAME; To = '<USER>' }
-    )
-    foreach ($r in $script:Results) {
-        foreach ($p in $pairs) {
-            if ($p.From) {
-                $r.Evidence = $r.Evidence -replace [regex]::Escape($p.From), $p.To
-                $r.Fix = $r.Fix -replace [regex]::Escape($p.From), $p.To
-            }
-        }
-    }
+    foreach ($r in $script:Results) { $r.Evidence = Protect-ReportText $r.Evidence; $r.Fix = Protect-ReportText $r.Fix }
     $script:Meta['Computer'] = '<HOST>'; $script:Meta['User'] = '<USER>'
 }
 

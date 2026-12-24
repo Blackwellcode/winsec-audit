@@ -47,3 +47,5 @@ jobs:
         run: ./tests/Test-Smoke.ps1
       - name: Defender data unavailable (Error, never Pass)
         run: ./tests/Test-DefenderUnavailable.ps1
+      - name: Check results for fixed inputs
+        run: ./tests/Test-Evaluation.ps1
